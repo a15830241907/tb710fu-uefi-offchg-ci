@@ -14,6 +14,8 @@
 #ifndef TB710FU_HOST_PREVIEW
 #include <Uefi.h>
 #include <Library/BaseMemoryLib.h>
+#include <Library/MemoryAllocationLib.h>
+#include <Library/PrintLib.h>
 #endif
 
 #include "Tb710fuFont.h"
