@@ -51,6 +51,8 @@
 #define ADC5_VBAT_CHGR           0x94U
 #define ADC5_VBAT_QBG            0x8FU
 #define ADC5_VPH_PWR             0x8EU
+#define ADC5_USB_SNS_V_16        0x11U   /* PM8550B USB sense /16 */
+#define ADC5_IIN_SMB             0x19U   /* PM8550B SMB input current, prescale 1280/4100 */
 
 //
 // 电压到电量的粗映射（锂离子放电曲线近似，仅用于指示）
@@ -286,6 +288,53 @@ ReadBatteryVoltage (
   return EFI_SUCCESS;
 }
 
+/** ADC5 Gen3 code -> microvolts, per qcom_vadc_scale_hw_calib_current(). **/
+STATIC
+UINT32
+AdcCodeToMicrovolts (
+  IN UINT16  Raw
+  )
+{
+  return (UINT32)(((UINT64)Raw * 1875000ULL) / 0x70E4ULL);
+}
+
+/** Read USB input power (mW) from PM8550B ADC5 (matches main branch logic):
+ *  IIN_SMB (0x19) prescale = 1280/4100; USB_SNS_V_16 (0x11) divided by 16. */
+STATIC UINT32  mLastValidPowerMw = 0;
+
+STATIC
+EFI_STATUS
+ReadChargerPowerMw (
+  OUT UINT32  *PowerMw
+  )
+{
+  EFI_STATUS  Status;
+  UINT16      RawIin;
+  UINT16      RawVusb;
+  UINT64      IinUa;
+  UINT64      VusbUv;
+  UINT64      Mw;
+
+  *PowerMw = mLastValidPowerMw;
+  Status = Adc5ReadChannel (ADC5_IIN_SMB, &RawIin);
+  if (EFI_ERROR (Status) || (RawIin == 0xFFFFU)) {
+    return EFI_DEVICE_ERROR;
+  }
+  Status = Adc5ReadChannel (ADC5_USB_SNS_V_16, &RawVusb);
+  if (EFI_ERROR (Status) || (RawVusb == 0xFFFFU)) {
+    return EFI_DEVICE_ERROR;
+  }
+  IinUa  = ((UINT64)AdcCodeToMicrovolts (RawIin) * 4100ULL) / 1280ULL;
+  VusbUv = (UINT64)AdcCodeToMicrovolts (RawVusb) * 16ULL;
+  Mw     = (VusbUv * IinUa) / 1000000000ULL;
+  if (Mw > 200000ULL) {
+    return EFI_DEVICE_ERROR;
+  }
+  mLastValidPowerMw = (UINT32)Mw;
+  *PowerMw = mLastValidPowerMw;
+  return EFI_SUCCESS;
+}
+
 /**
   读充电状态。
 **/
@@ -387,6 +436,13 @@ BatteryGetInfo (
     Info->ChargeState   = ChargeState;
     Info->AdapterPresent = Adapter;
   }
+
+  /* Clear cached input power on confirmed adapter removal so a subsequent
+   * ADC transient failure cannot hold a stale non-zero power value. */
+  if ((Info->ChargeState == Tb710fuChargeNoAdapter) && !Info->AdapterPresent) {
+    mLastValidPowerMw = 0;
+  }
+  (VOID)ReadChargerPowerMw (&Info->PowerMw);
 
   return EFI_SUCCESS;
 }

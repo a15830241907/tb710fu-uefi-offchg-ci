@@ -29,6 +29,7 @@
 #include <Library/UefiLib.h>
 
 #include <Protocol/GraphicsOutput.h>
+#include <Protocol/SimpleFileSystem.h>
 #include <Protocol/SerialIo.h>
 
 #include "Library/Tb710fuBootSlotLib.h"
@@ -1454,6 +1455,549 @@ UpdateSelectionVisual (
   }
 }
 
+
+//
+// ------------------------- 关机充电（off-mode charging） -------------------------
+//
+// 从 main 分支（65ce106）移植回 legacy/ab-slot-main（A/B 双槽结构）：
+//   - 通过 SPMI MMIO 只读 PMK8550 SDAM_5/SDAM_6 的 PON 日志，按周期边界
+//     （最近一次 RESET_TRIGGER 之后的第一个 PON_TRIGGER）判定本次上电是否为充电器插入；
+//   - 若是充电器上电，则进入 UEFI 关机充电界面（绝不自动启动 macOS/Android）；
+//   - 短按电源键熄屏、熄屏状态短按点亮；亮屏状态长按电源键 >=2s 冷重启回到双系统菜单；
+//     开机时按住音量键可跳过充电界面直接进菜单；
+//   - 拔掉充电器后（输入功率与适配器在位位均确认消失满 6s）执行 PSCI SYSTEM_OFF 真断电。
+// 安全约束：所有 SPMI/ADC/按键/触摸读取均为只读；不写 SDAM、不写 misc、不改 GPT/槽位。
+//
+
+#define PONCHG_SPMI_CORE_BASE    0x0C400000U
+#define PONCHG_SPMI_CONFIG_BASE  0x0C42D000U
+#define PONCHG_SPMI_OBS_BASE     0x0C440000U
+#define PONCHG_SPMI_OBS_STRIDE   0x20U
+#define PONCHG_SDAM5_PPID        0x074U
+#define PONCHG_SDAM6_PPID        0x075U
+
+STATIC
+BOOLEAN
+PonChgSpmiWait (
+  IN UINTN  Base
+  )
+{
+  UINTN  Try;
+
+  for (Try = 0; Try < 1000U; Try++) {
+    UINT32  St = MmioRead32 (Base + 8U);
+    if ((St & 1U) != 0) {
+      return ((St & 0xEU) == 0);
+    }
+    MicroSecondDelay (10);
+  }
+  return FALSE;
+}
+
+STATIC
+INTN
+PonChgApidForPpid (
+  IN UINTN  PpId,
+  OUT UINT8 *OwnerOut
+  )
+{
+  UINTN  Count = MmioRead32 (PONCHG_SPMI_CORE_BASE + 4U) & 0x7FFU;
+  UINTN  Idx;
+  INTN   Fallback = -1;
+
+  *OwnerOut = 0xFFU;
+  if ((Count == 0U) || (Count > 1024U)) {
+    return -1;
+  }
+  for (Idx = 0; Idx < Count; Idx++) {
+    UINT32  Map   = MmioRead32 (PONCHG_SPMI_CORE_BASE + 0x2000U + 4U * Idx);
+    UINT8   Owner = (UINT8)(MmioRead32 (PONCHG_SPMI_CONFIG_BASE + 4U * Idx) & 7U);
+    if (((Map >> 8) & 0xFFFU) == PpId) {
+      if (Owner == 0U) {
+        *OwnerOut = Owner;
+        return (INTN)Idx;
+      }
+      if (Fallback < 0) {
+        Fallback = (INTN)Idx;
+        *OwnerOut = Owner;
+      }
+    }
+  }
+  return Fallback;
+}
+
+STATIC
+BOOLEAN
+PonChgReadSdam (
+  IN INTN   Apid,
+  OUT UINT8 *Out128
+  )
+{
+  UINTN  Obs = PONCHG_SPMI_OBS_BASE + PONCHG_SPMI_OBS_STRIDE * (UINTN)Apid;
+  UINTN  Idx;
+
+  for (Idx = 0; Idx < 128U; Idx++) {
+    UINT8  Val;
+    MmioWrite32 (Obs + 0U, (1U << 27) | ((UINT32)(0x40U + Idx) << 4));
+    MemoryFence ();
+    if (!PonChgSpmiWait (Obs)) {
+      return FALSE;
+    }
+    Val = (UINT8)MmioRead32 (Obs + 24U);
+    Out128[Idx] = Val;
+  }
+  return TRUE;
+}
+
+STATIC
+UINT8
+PonChgWinByte (
+  IN CONST UINT8  *B5,
+  IN CONST UINT8  *B6,
+  IN UINT32        Flat
+  )
+{
+  UINT32  F = Flat % 234U;
+  UINT32  B = F / 117U;
+  UINT32  O = 0x4bU + (F % 117U);
+
+  return (B == 0U) ? B5[O - 0x40U] : B6[O - 0x40U];
+}
+
+STATIC
+BOOLEAN
+PonChgIsCharger (
+  OUT CHAR8  *Log,
+  IN UINTN    LogSize
+  )
+{
+  STATIC CONST UINT16  Triggers[] = { 0x71C2, 0x31C2, 0x0202, 0x18A0, 0x2763, 0x8732 };
+  UINT8                B5[128];
+  UINT8                B6[128];
+  UINT8                Owner5 = 0xFFU;
+  UINT8                Owner6 = 0xFFU;
+  INTN                 Apid5;
+  INTN                 Apid6;
+  UINT8                Num;
+  UINT8                Ptr;
+  UINT8                Sd;
+  UINT32               Head;
+  UINT32               I;
+  INT32                Boundary = -1;
+  INT32                CauseIdx = -1;
+  UINT16               Cause = 0;
+  UINTN                K;
+
+  Apid5 = PonChgApidForPpid (PONCHG_SDAM5_PPID, &Owner5);
+  Apid6 = PonChgApidForPpid (PONCHG_SDAM6_PPID, &Owner6);
+  if ((Apid5 < 0) || (Apid6 < 0) ||
+      !PonChgReadSdam (Apid5, B5) || !PonChgReadSdam (Apid6, B6))
+  {
+    AsciiSPrint (Log, LogSize, "OFFCHG PON verdict=spmi-fail apid=(%d,%d) owner=(%d,%d)\r\n",
+      (INT32)Apid5, (INT32)Apid6, Owner5, Owner6);
+    return FALSE;
+  }
+  AsciiSPrint (Log, LogSize, "OFFCHG PON raw apid=(%d,%d) owner=(%d,%d)\r\n",
+    (INT32)Apid5, (INT32)Apid6, Owner5, Owner6);
+  SerialPrint (Log);
+
+  Num = B5[0x45U - 0x40U];
+  Ptr = B5[0x46U - 0x40U];
+  Sd  = B5[0x47U - 0x40U];
+  if ((Num != 1U) || (Ptr < 0x4bU) || (Ptr > 0xbfU) || (Sd >= 2U)) {
+    AsciiSPrint (Log, LogSize, "OFFCHG PON verdict=hdr-bad num=%d ptr=0x%x sd=%d\r\n", Num, Ptr, Sd);
+    return FALSE;
+  }
+  Head = (UINT32)(Ptr - 0x4bU) + ((Sd == 1U) ? 117U : 0U);
+
+  for (I = 1U; I <= 58U; I++) {
+    UINT32  Pos = (Head + 234U - I * 4U) % 234U;
+    UINT8   Ev  = PonChgWinByte (B5, B6, Pos + 1U);
+    UINT16  D   = (UINT16)(((UINT16)PonChgWinByte (B5, B6, Pos + 2U) << 8) |
+                            PonChgWinByte (B5, B6, Pos + 3U));
+    if (Ev == 0x06U) {
+      Boundary = (INT32)I;
+      break;
+    }
+    if (Ev == 0x01U) {
+      CauseIdx = (INT32)I;
+      Cause = D;
+    }
+  }
+  for (K = 0; K < sizeof (Triggers) / sizeof (Triggers[0]); K++) {
+    if (Cause == Triggers[K]) {
+      AsciiSPrint (Log, LogSize,
+        "OFFCHG PON verdict=charger ptr=0x%x sd=%d boundary=#%d pon=#%d data=0x%04x\r\n",
+        Ptr, Sd, Boundary, CauseIdx, Cause);
+      return TRUE;
+    }
+  }
+  AsciiSPrint (Log, LogSize,
+    "OFFCHG PON verdict=normal ptr=0x%x sd=%d boundary=#%d pon=#%d data=0x%04x\r\n",
+    Ptr, Sd, Boundary, CauseIdx, Cause);
+  return FALSE;
+}
+
+STATIC
+VOID
+OffChgFlushFrame (
+  IN UINT32  Percent,
+  IN BOOLEAN Charging,
+  IN UINT32  PowerMw,
+  IN UINT32  PhaseMs
+  )
+{
+  UINTN  Pass;
+
+  for (Pass = 0; Pass < 3U; Pass++) {
+    UiRenderCharger (&mSurface, Percent, Charging, TRUE, PowerMw, FALSE, PhaseMs);
+    MemoryFence ();
+    gBS->Stall (20000);
+  }
+}
+
+STATIC
+VOID
+OffChgFlushBlack (
+  VOID
+  )
+{
+  UINTN  Bytes = (UINTN)mSurface.Stride * (UINTN)mSurface.Height * sizeof (UINT32);
+  UINTN  Pass;
+
+  for (Pass = 0; Pass < 3U; Pass++) {
+    ZeroMem (mSurface.Fb, Bytes);
+    MemoryFence ();
+    gBS->Stall (20000);
+  }
+}
+
+STATIC
+UINT32
+OffChgVoltagePct (
+  IN UINT32  Mv
+  )
+{
+  STATIC CONST UINT16  V[12] = { 4350, 4200, 4100, 4000, 3900, 3800, 3750, 3700, 3650, 3600, 3500, 3400 };
+  STATIC CONST UINT8   P[12] = { 100,  95,   88,   78,   65,   50,   40,   30,   20,   12,   5,    0 };
+  UINTN  I;
+
+  if (Mv >= V[0]) {
+    return 100U;
+  }
+  for (I = 0; I < 11U; I++) {
+    if ((Mv <= V[I]) && (Mv >= V[I + 1])) {
+      UINT32  Span = V[I] - V[I + 1];
+      UINT32  Pos  = Mv - V[I + 1];
+      return (UINT32)P[I + 1] + (Pos * (UINT32)(P[I] - P[I + 1])) / Span;
+    }
+  }
+  return 0U;
+}
+
+STATIC
+BOOLEAN
+OffChgReadBaseline (
+  OUT UINT32  *BasePct,
+  OUT UINT32  *BaseMv
+  )
+{
+  EFI_STATUS                       Status;
+  EFI_HANDLE                      *Handles = NULL;
+  UINTN                            Count = 0;
+  UINTN                            Index;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs;
+  EFI_FILE_PROTOCOL               *Root;
+  EFI_FILE_PROTOCOL               *File;
+  CHAR16                           Path[] = L"\\EFI\\TB710FU\\battery.cap";
+  CHAR8                            Buf[64];
+  UINT64                           Size = sizeof (Buf) - 1U;
+  UINT32                           Cap = 0;
+  UINT32                           Mv = 0;
+  UINTN                            Pos = 0;
+
+  Status = gBS->LocateHandleBuffer (ByProtocol,
+                  &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles);
+  if (EFI_ERROR (Status) || (Count == 0U)) {
+    return FALSE;
+  }
+  for (Index = 0; Index < Count; Index++) {
+    Status = gBS->HandleProtocol (Handles[Index],
+                   &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
+    if (EFI_ERROR (Status)) {
+      continue;
+    }
+    Status = Fs->OpenVolume (Fs, &Root);
+    if (EFI_ERROR (Status)) {
+      continue;
+    }
+    Status = Root->Open (Root, &File, Path, EFI_FILE_MODE_READ, 0);
+    if (EFI_ERROR (Status)) {
+      Root->Close (Root);
+      continue;
+    }
+    Size = sizeof (Buf) - 1U;
+    Status = File->Read (File, &Size, Buf);
+    File->Close (File);
+    Root->Close (Root);
+    if (EFI_ERROR (Status) || (Size == 0U)) {
+      return FALSE;
+    }
+    Buf[Size] = '\0';
+    while ((Pos < (UINTN)Size) && (Buf[Pos] >= '0') && (Buf[Pos] <= '9')) {
+      Cap = Cap * 10U + (UINT32)(Buf[Pos] - '0');
+      Pos++;
+    }
+    while ((Pos < (UINTN)Size) && ((Buf[Pos] < '0') || (Buf[Pos] > '9'))) {
+      Pos++;
+    }
+    while ((Pos < (UINTN)Size) && (Buf[Pos] >= '0') && (Buf[Pos] <= '9')) {
+      Mv = Mv * 10U + (UINT32)(Buf[Pos] - '0');
+      Pos++;
+    }
+    if ((Cap <= 100U) && (Mv >= 2500U) && (Mv <= 5200U)) {
+      *BasePct = Cap;
+      *BaseMv  = Mv;
+      return TRUE;
+    }
+    return FALSE;
+  }
+  return FALSE;
+}
+
+STATIC
+UINT32
+OffChgBaselinePct (
+  IN UINT32  BasePct,
+  IN UINT32  BaseMv,
+  IN UINT32  CurMv
+  )
+{
+  INT32  Pct = (INT32)BasePct +
+               (INT32)OffChgVoltagePct (CurMv) -
+               (INT32)OffChgVoltagePct (BaseMv);
+
+  if (Pct < 0) {
+    return 0U;
+  }
+  return (Pct > 100) ? 100U : (UINT32)Pct;
+}
+
+STATIC UINT32   mOffChgMv = 0;
+STATIC UINT8    mOffChgPercent = 0;
+STATIC UINT32   mOffChgPowerMw = 0;
+STATIC BOOLEAN  mOffChgCharging = FALSE;
+STATIC BOOLEAN  mOffChgFull = FALSE;
+STATIC BOOLEAN  mOffChgPresent = FALSE;
+
+STATIC
+VOID
+OffChgReadBattery (
+  VOID
+  )
+{
+  TB710FU_BATTERY_INFO  Info;
+  EFI_STATUS            Status;
+  UINT32                Pwr;
+
+  if (mBattery == NULL) {
+    return;
+  }
+  Status = mBattery->GetInfo (mBattery, &Info);
+  if (EFI_ERROR (Status)) {
+    /* 单次读数异常保持上一帧已知状态，绝不据此误判拔电 */
+    return;
+  }
+  mOffChgMv        = Info.VoltageMv;
+  mOffChgPercent   = Info.Percent;
+  mOffChgFull      = (Info.ChargeState == Tb710fuChargeFull);
+  Pwr              = Info.PowerMw;
+  mOffChgPowerMw   = Pwr;
+  mOffChgCharging  = (Pwr >= 100U) || (Info.ChargeState == Tb710fuChargeCharging);
+  /* 只要 USB 输入功率 >100mW 或 PMIC 适配器在位位仍有效，均视为充电器仍在供电。
+   * 只有两者同时消失（连续多轮确认）才判定拔线，兼顾不误断电、不漏断电。 */
+  mOffChgPresent   = ((Pwr >= 100U) || Info.AdapterPresent) &&
+                     (Info.ChargeState != Tb710fuChargeNoAdapter || Pwr >= 100U);
+}
+
+STATIC
+EFI_STATUS
+OffChgRunChargerUi (
+  VOID
+  )
+{
+  #define OFFCHG_FRAME_MS      50U
+  #define OFFCHG_POLL_MS       1500U
+  #define OFFCHG_TIMEOUT_MS    15000U
+  #define OFFCHG_LONG_MS       2000U
+  #define OFFCHG_UNPLUG_MS     6000U
+  #define OFFCHG_BL_LEVEL      1400U
+  #define OFFCHG_BL_DIM        1U
+
+  UINT32  NowMs = 0;
+  UINT32  LastPollMs = 0;
+  UINT32  ScreenOnMs = 0;
+  UINT32  DisplayPct = 0xFFFFFFFFU;
+  UINT32  PowerMw = 0;
+  BOOLEAN LastCharging = FALSE;
+  BOOLEAN ScreenOn = TRUE;
+  BOOLEAN LastPower = FALSE;
+  BOOLEAN ArmLongPress = FALSE;
+  UINT32  PowerHeldMs = 0;
+  UINT32  UnplugMs = 0;
+  BOOLEAN Dirty = TRUE;
+  UINT32  BasePct = 0;
+  UINT32  BaseMv = 0;
+  BOOLEAN HasBase;
+
+  SerialPrint ("OFFCHG: A/B-slot UEFI off-mode charging UI active\r\n");
+  HasBase = OffChgReadBaseline (&BasePct, &BaseMv);
+  OffChgReadBattery ();
+  DisplayPct = (mOffChgPercent != 0U || mOffChgMv >= 3400U)
+    ? (HasBase ? OffChgBaselinePct (BasePct, BaseMv, mOffChgMv) : mOffChgPercent)
+    : 0U;
+  PowerMw = mOffChgPowerMw;
+  LastCharging = mOffChgCharging || mOffChgFull;
+  OffChgFlushFrame (DisplayPct, LastCharging, PowerMw, 0);
+  gBS->Stall (60000);
+  if (mPanelPower != NULL) {
+    mPanelPower->SetBrightness (mPanelPower, OFFCHG_BL_LEVEL);
+  }
+  gBS->Stall (30000);
+  OffChgFlushFrame (DisplayPct, LastCharging, PowerMw, 0);
+
+  while (TRUE) {
+    TB710FU_KEY_STATE  Keys;
+    BOOLEAN            Power = FALSE;
+
+    gBS->Stall (OFFCHG_FRAME_MS * 1000U);
+    NowMs += OFFCHG_FRAME_MS;
+
+    if ((mKeys != NULL) && !EFI_ERROR (mKeys->Poll (mKeys, &Keys))) {
+      Power = Keys.Power;
+    }
+
+    if (NowMs - LastPollMs >= OFFCHG_POLL_MS) {
+      UINT32  RawPct;
+      UINT32  NewPwr;
+      INT32   Diff;
+      LastPollMs = NowMs;
+      OffChgReadBattery ();
+
+      RawPct = HasBase ? OffChgBaselinePct (BasePct, BaseMv, mOffChgMv) : mOffChgPercent;
+      if ((DisplayPct == 0xFFFFFFFFU) ||
+          (RawPct >= DisplayPct + 2U) ||
+          (RawPct + 3U <= DisplayPct))
+      {
+        DisplayPct = RawPct;
+        Dirty = TRUE;
+      }
+
+      if ((mOffChgCharging || mOffChgFull) != LastCharging) {
+        LastCharging = mOffChgCharging || mOffChgFull;
+        Dirty = TRUE;
+      }
+
+      /* 功率显示直接跟随真实读数（拔电后如实降到接近 0W） */
+      NewPwr = mOffChgPowerMw;
+      Diff = (NewPwr > PowerMw) ? (INT32)(NewPwr - PowerMw) : -(INT32)(PowerMw - NewPwr);
+      if ((Diff >= 300) || (Diff <= -300) || ((NewPwr < 100U) != (PowerMw < 100U))) {
+        CHAR8  PwrMsg[96];
+        PowerMw = NewPwr;
+        Dirty = TRUE;
+        AsciiSPrint (PwrMsg, sizeof (PwrMsg),
+          "OFFCHG: pct=%d power=%umW present=%d\r\n", (INT32)DisplayPct, PowerMw, (INT32)mOffChgPresent);
+        SerialPrint (PwrMsg);
+      } else {
+        PowerMw = NewPwr;
+      }
+
+      /* 拔线判定：修复 main 的 NewPwr 自锁与 BatteryFull 豁免缺陷。
+       * 只要充电器供电/在位信号连续消失满 6s，即执行真断电关机。 */
+      if (!mOffChgPresent) {
+        UnplugMs += OFFCHG_POLL_MS;
+        if (UnplugMs >= OFFCHG_UNPLUG_MS) {
+          SerialPrint ("OFFCHG: charger unplugged -> SYSTEM_OFF\r\n");
+          OffChgFlushBlack ();
+          gBS->Stall (60000);
+          if (mPanelPower != NULL) {
+            mPanelPower->SetBrightness (mPanelPower, 0);
+          }
+          gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
+          (VOID)MenuSmc4 (0x84000008ULL, 0, 0, 0, NULL);
+          while (TRUE) {
+            gBS->Stall (100000);
+          }
+        }
+      } else {
+        UnplugMs = 0;
+      }
+    }
+
+    /* 15s 自动熄屏（保持背光 1/4080 避免面板重新点亮时刷出 XBL 开机画面） */
+    if (ScreenOn && ((NowMs - ScreenOnMs >= OFFCHG_TIMEOUT_MS) ||
+                     (mOffChgFull && (NowMs > 5000U))))
+    {
+      ScreenOn = FALSE;
+      OffChgFlushBlack ();
+      gBS->Stall (60000);
+      if (mPanelPower != NULL) {
+        mPanelPower->SetBrightness (mPanelPower, OFFCHG_BL_DIM);
+      }
+      Dirty = TRUE;
+    }
+
+    if (Power && !LastPower) {
+      ArmLongPress = ScreenOn;
+      if (!ScreenOn) {
+        ScreenOn = TRUE;
+        ScreenOnMs = NowMs;
+        OffChgFlushFrame (DisplayPct, LastCharging, PowerMw, NowMs);
+        gBS->Stall (60000);
+        if (mPanelPower != NULL) {
+          mPanelPower->SetBrightness (mPanelPower, OFFCHG_BL_LEVEL);
+        }
+        gBS->Stall (30000);
+        OffChgFlushFrame (DisplayPct, LastCharging, PowerMw, NowMs);
+        Dirty = FALSE;
+      }
+    }
+    if (Power) {
+      if (ArmLongPress && ScreenOn) {
+        PowerHeldMs += OFFCHG_FRAME_MS;
+        if (PowerHeldMs >= OFFCHG_LONG_MS) {
+          SerialPrint ("OFFCHG: long power -> cold reset to dual-boot menu\r\n");
+          MenuPsciColdReset ();
+          while (TRUE) {
+            gBS->Stall (100000);
+          }
+        }
+      }
+    } else {
+      if (LastPower && (PowerHeldMs >= 150U) && (PowerHeldMs < OFFCHG_LONG_MS) && ArmLongPress) {
+        ScreenOn = FALSE;
+        OffChgFlushBlack ();
+        gBS->Stall (60000);
+        if (mPanelPower != NULL) {
+          mPanelPower->SetBrightness (mPanelPower, OFFCHG_BL_DIM);
+        }
+      }
+      PowerHeldMs = 0;
+      ArmLongPress = FALSE;
+    }
+    LastPower = Power;
+
+    if (ScreenOn) {
+      if (Dirty) {
+        UiRenderCharger (&mSurface, DisplayPct, LastCharging, TRUE, PowerMw, FALSE, NowMs);
+        Dirty = FALSE;
+      } else if (LastCharging) {
+        UiRenderCharger (&mSurface, DisplayPct, LastCharging, TRUE, PowerMw, TRUE, NowMs);
+      }
+    }
+  }
+}
+
 //
 // ------------------------- 主入口 -------------------------
 //
@@ -1515,6 +2059,21 @@ UefiMain (
     ZeroMem (&BootKeys, sizeof (BootKeys));
     if ((mKeys != NULL) && !EFI_ERROR (mKeys->Poll (mKeys, &BootKeys))) {
       ForceMenu = BootKeys.VolumeUp || BootKeys.VolumeDown;
+    }
+
+    {
+      CHAR8  PonLog[256];
+
+      PonLog[0] = '\0';
+      if (!ForceMenu && PonChgIsCharger (PonLog, sizeof (PonLog))) {
+        SerialPrint (PonLog);
+        return OffChgRunChargerUi ();
+      }
+      if (PonLog[0] != '\0') {
+        SerialPrint (PonLog);
+      } else if (!ForceMenu) {
+        SerialPrint ("OFFCHG: PON verdict=non-charger -> normal menu\r\n");
+      }
     }
 
     if (ForceMenu) {

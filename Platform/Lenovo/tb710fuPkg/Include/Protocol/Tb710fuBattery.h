@@ -30,6 +30,7 @@ typedef struct {
   TB710FU_CHARGE_STATE  ChargeState;
   BOOLEAN               AdapterPresent;
   CONST CHAR16          *Source;      // 数据来源描述，用于诊断
+  UINT32                PowerMw;         // USB input power mW (appended at end: original offsets unchanged)
 } TB710FU_BATTERY_INFO;
 
 typedef struct _TB710FU_BATTERY_PROTOCOL TB710FU_BATTERY_PROTOCOL;

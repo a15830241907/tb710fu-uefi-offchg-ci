@@ -145,6 +145,17 @@ UiRenderFull (
   );
 
 VOID
+UiRenderCharger (
+  IN CONST TB710FU_UI_SURFACE  *Surface,
+  IN UINT32                    Percent,
+  IN BOOLEAN                   Charging,
+  IN BOOLEAN                   ScreenOn,
+  IN UINT32                    PowerMw,
+  IN BOOLEAN                   AnimateOnly,
+  IN UINT32                    PhaseMs
+  );
+
+VOID
 UiRedrawCard (
   IN CONST TB710FU_UI_SURFACE  *Surface,
   IN CONST TB710FU_UI_STATE    *State,

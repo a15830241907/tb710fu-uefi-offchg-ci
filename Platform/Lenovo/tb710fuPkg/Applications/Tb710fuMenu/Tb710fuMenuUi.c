@@ -17,6 +17,7 @@
 #endif
 
 #include "Tb710fuFont.h"
+#include "Tb710fuFontSdf.h"
 #include "Tb710fuMenuUi.h"
 
 //
@@ -1638,6 +1639,654 @@ UiRenderFull (
   }
   DrawFooterInternal (Surface);
   BlitRect (Surface, 0, 0, (INT32)Surface->Width, (INT32)Surface->Height);
+}
+
+// Linux tb-charger-ui v2 配色与闪电多边形（§475，用户要求 UEFI 充电样式与之统一）
+#define CHG_COL_BG        0x0002060CU
+#define CHG_COL_WHITE     0x00F2F5FAU
+#define CHG_COL_SUBTEXT   0x008E99A8U
+#define CHG_COL_TRACK     0x0018202BU
+#define CHG_COL_TRACK_EDGE 0x00243040U
+#define CHG_COL_GREEN     0x0000E676U
+#define CHG_COL_GREEN_HI  0x0069F0AEU
+#define CHG_COL_AMBER     0x00FFB300U
+#define CHG_COL_AMBER_HI  0x00FFE082U
+#define CHG_COL_RED       0x00FF5252U
+#define CHG_COL_RED_HI    0x00FF8A80U
+#define CHG_COL_GLOW      0x008CF0C0U   /* soft mint gloss: between green HiColor and white */
+
+STATIC CONST INT32  mBoltX[7] = { 615, 243, 481, 385, 757, 519, 615 };
+STATIC CONST INT32  mBoltY[7] = {   0, 573, 573, 1000, 427, 427,   0 };
+
+/* Linux aa_polygon(): even-odd fill with 4x4 supersampling, Q8 vertices */
+STATIC
+VOID
+DrawBoltAA (
+  IN CONST TB710FU_UI_SURFACE  *S,
+  IN INT32                     Cx,
+  IN INT32                     Top,
+  IN INT32                     Hgt,
+  IN UINT32                    Color
+  )
+{
+  INT32  Vx[7];
+  INT32  Vy[7];
+  INT32  Xmin = 100000000;
+  INT32  Xmax = -100000000;
+  INT32  Ymin = 100000000;
+  INT32  Ymax = -100000000;
+  INT32  X;
+  INT32  Y;
+  INT32  K;
+
+  if (Hgt <= 0) {
+    return;
+  }
+  for (K = 0; K < 7; K++) {
+    Vx[K] = (Cx + (mBoltX[K] - 500) * Hgt * 74 / 100000) * 256;
+    Vy[K] = (Top + mBoltY[K] * Hgt / 1000) * 256;
+    if (Vx[K] < Xmin) Xmin = Vx[K];
+    if (Vx[K] > Xmax) Xmax = Vx[K];
+    if (Vy[K] < Ymin) Ymin = Vy[K];
+    if (Vy[K] > Ymax) Ymax = Vy[K];
+  }
+  Xmin = (Xmin >> 8) - 1;
+  Xmax = (Xmax >> 8) + 1;
+  Ymin = (Ymin >> 8) - 1;
+  Ymax = (Ymax >> 8) + 1;
+
+  for (Y = Ymin; Y <= Ymax; Y++) {
+    for (X = Xmin; X <= Xmax; X++) {
+      UINT32  Hits = 0;
+      INT32   Sy;
+      INT32   Sx;
+
+      for (Sy = 0; Sy < 4; Sy++) {
+        INT32  Py = Y * 256 + Sy * 64 + 32;
+        for (Sx = 0; Sx < 4; Sx++) {
+          INT32  Px = X * 256 + Sx * 64 + 32;
+          BOOLEAN Inside = FALSE;
+
+          for (K = 0; K < 6; K++) {
+            INT32  X0 = Vx[K];
+            INT32  Y0 = Vy[K];
+            INT32  X1 = Vx[K + 1];
+            INT32  Y1 = Vy[K + 1];
+            if (((Y0 > Py) != (Y1 > Py)) &&
+                (Px < X0 + (INT32)(((INT64)(Py - Y0) * (X1 - X0)) / (Y1 - Y0))))
+            {
+              Inside = !Inside;
+            }
+          }
+          if (Inside) {
+            Hits++;
+          }
+        }
+      }
+      if (Hits > 0U) {
+        BlendPixel (S, X, Y, Color, Hits * 16U);
+      }
+    }
+  }
+}
+
+/* ---- Linux tb-charger-ui analytic SDF AA primitives (integer Q8/Q16) ----
+ * Distances are Q8 (256 = 1 pixel), unit vectors Q16 (65536 = 1.0).
+ * Equivalent to aa_arc / aa_arc_glow / aa_disc / edge_cov in
+ * charger/src/tb-charger-ui.c: edge_cov(d)=(0.5-d)*255 for d in [-0.5,0.5]. */
+#define CHG_TAU_DEG   360
+#define CHG_STEP_DEG  260          /* 2.6 deg per sub-segment, as in Linux */
+#define CHG_STEP_COS  65468        /* 65536 * cos(2.6 deg) */
+#define CHG_STEP_SIN  2970         /* 65536 * sin(2.6 deg) */
+
+STATIC
+UINT32
+ChgEdgeCov (
+  IN INT32  D
+  )
+{
+  INT32  C = 128 - D;              /* D=0 -> 128 (0.5px), D=-128 -> 256, D=128 -> 0 */
+
+  if (C <= 0) {
+    return 0U;
+  }
+  return (C >= 256) ? 255U : (UINT32)C;
+}
+
+STATIC
+INT32
+ChgSqrtQ8 (
+  IN INT64  V
+  )
+{
+  return (INT32)ISqrt64 ((UINT64)V);
+}
+
+STATIC
+VOID
+ChgAaDisc (
+  IN CONST TB710FU_UI_SURFACE  *S,
+  IN INT32                     Cx,
+  IN INT32                     Cy,
+  IN INT32                     R,
+  IN UINT32                    Rgb
+  )
+{
+  INT32  Rq = R * 256;
+  INT32  Ht = Rq;
+  INT32  X0 = Cx - R - 2;
+  INT32  X1 = Cx + R + 2;
+  INT32  Y0 = Cy - R - 2;
+  INT32  Y1 = Cy + R + 2;
+  INT32  X;
+  INT32  Y;
+
+  for (Y = Y0; Y <= Y1; Y++) {
+    INT64  Dy = ((INT64)Y + 512LL - (INT64)Cy * 256LL);
+    for (X = X0; X <= X1; X++) {
+      INT64  Dx = ((INT64)X + 512LL - (INT64)Cx * 256LL);
+      INT32  D = ChgSqrtQ8 (Dx * Dx + Dy * Dy) - Ht;
+      UINT32 Cov = ChgEdgeCov (D);
+
+      if (Cov > 0U) {
+        BlendPixel (S, X, Y, Rgb, Cov);
+      }
+    }
+  }
+}
+
+/* Unit vector at screen angle Deg (0.5 deg fine rotation from 12 o'clock) */
+STATIC
+VOID
+ChgUnitVecAtDeg (
+  IN INT32   Deg,
+  OUT INT32 *Ux,
+  OUT INT32 *Uy
+  )
+{
+  INT32  X = 0;
+  INT32  Y = -65536;
+  INT32  Steps = (Deg + 90) * 2;
+  INT32  K;
+
+  if (Steps < 0) {
+    Steps = 0;
+  }
+  for (K = 0; K < Steps; K++) {
+    INT32  Nx = (INT32)(((INT64)X * 65534LL - (INT64)Y * 572LL) >> 16);
+    INT32  Ny = (INT32)(((INT64)X * 572LL + (INT64)Y * 65534LL) >> 16);
+    X = Nx;
+    Y = Ny;
+  }
+  *Ux = X;
+  *Uy = Y;
+}
+
+/* Segment-free analytic SDF arc: one global half-plane test for the entire
+ * arc plus round end caps only at the two true endpoints. Eliminates all
+ * segment seams / inner-ring green dots. */
+STATIC
+VOID
+ChgAaArc (
+  IN CONST TB710FU_UI_SURFACE  *S,
+  IN INT32                     Cx,
+  IN INT32                     Cy,
+  IN INT32                     R,
+  IN INT32                     Thick,
+  IN INT32                     Deg0,
+  IN INT32                     Deg1,
+  IN UINT32                    Rgb
+  )
+{
+  INT32  Span = Deg1 - Deg0;
+  INT32  Ht = (Thick * 256) / 2;
+  INT32  Rq = R * 256;
+  INT32  Rmin = Rq - Ht - 512;
+  INT32  Rmax = Rq + Ht + 512;
+  INT32  Bound = (Rmax + 255) / 256 + 1;
+  INT32  X0 = Cx - Bound;
+  INT32  X1 = Cx + Bound;
+  INT32  Y0 = Cy - Bound;
+  INT32  Y1 = Cy + Bound;
+  INT32  Ux0, Uy0, Ux1, Uy1;
+  INT32  Ex0, Ey0, Ex1, Ey1;
+  INT32  X;
+  INT32  Y;
+
+  if (Span <= 0) {
+    return;
+  }
+  ChgUnitVecAtDeg (Deg0, &Ux0, &Uy0);
+  ChgUnitVecAtDeg (Deg1, &Ux1, &Uy1);
+  Ex0 = (INT32)(((INT64)Ux0 * Rq) >> 16);
+  Ey0 = (INT32)(((INT64)Uy0 * Rq) >> 16);
+  Ex1 = (INT32)(((INT64)Ux1 * Rq) >> 16);
+  Ey1 = (INT32)(((INT64)Uy1 * Rq) >> 16);
+
+  for (Y = Y0; Y <= Y1; Y++) {
+    INT64  Dy = (INT64)Y * 256LL + 128LL - (INT64)Cy * 256LL;
+    for (X = X0; X <= X1; X++) {
+      INT64  Dx = (INT64)X * 256LL + 128LL - (INT64)Cx * 256LL;
+      INT64  R2 = Dx * Dx + Dy * Dy;
+      INT64  A, B, C, E;
+      INT32  Cross0;
+      INT32  Cross1;
+      INT32  D0, D1, D;
+      UINT32 Cov;
+
+      if ((R2 > (INT64)Rmax * Rmax) || (R2 < (INT64)Rmin * Rmin)) {
+        continue;
+      }
+      Cross0 = (INT32)(((INT64)Ux0 * Dy - (INT64)Uy0 * Dx) >> 16);
+      Cross1 = (INT32)((Dx * Uy1 - Dy * Ux1) >> 16);
+
+      A = Ex0 - Dx; B = Ey0 - Dy;
+      C = Ex1 - Dx; E = Ey1 - Dy;
+      D0 = ChgSqrtQ8 (A * A + B * B) - Ht;
+      D1 = ChgSqrtQ8 (C * C + E * E) - Ht;
+      D = (D0 < D1) ? D0 : D1;
+
+      if (Span <= 180) {
+        if ((Cross0 >= 0) && (Cross1 >= 0)) {
+          INT32  Dr = ChgSqrtQ8 (R2) - Rq;
+          Dr = (Dr < 0) ? -Dr : Dr;
+          Dr -= Ht;
+          if (Dr < D) {
+            D = Dr;
+          }
+        }
+      } else {
+        if ((Cross0 >= 0) || (Cross1 >= 0)) {
+          INT32  Dr = ChgSqrtQ8 (R2) - Rq;
+          Dr = (Dr < 0) ? -Dr : Dr;
+          Dr -= Ht;
+          if (Dr < D) {
+            D = Dr;
+          }
+        }
+      }
+      Cov = ChgEdgeCov (D);
+      if (Cov > 0U) {
+        BlendPixel (S, X, Y, Rgb, Cov);
+      }
+    }
+  }
+}
+
+/* Linux aa_arc_glow(): bell-shaped (sin^2 ~ 4t(1-t)) highlight along [Deg0,Deg1] */
+STATIC
+VOID
+ChgAaArcGlow (
+  IN CONST TB710FU_UI_SURFACE  *S,
+  IN INT32                     Cx,
+  IN INT32                     Cy,
+  IN INT32                     R,
+  IN INT32                     Thick,
+  IN INT32                     Deg0,
+  IN INT32                     Deg1,
+  IN UINT32                    Rgb
+  )
+{
+  INT32  Span = Deg1 - Deg0;
+  INT32  Ht = (Thick * 256) / 2;
+  INT32  Rq = R * 256;
+  INT32  Rmin = Rq - Ht - 256;
+  INT32  Rmax = Rq + Ht + 256;
+  INT32  Bound = (Rmax + 255) / 256 + 1;
+  INT32  X0 = Cx - Bound;
+  INT32  X1 = Cx + Bound;
+  INT32  Y0 = Cy - Bound;
+  INT32  Y1 = Cy + Bound;
+  INT32  Ux0, Uy0, Ux1, Uy1;
+  INT32  X;
+  INT32  Y;
+
+  if (Span <= 2) {
+    return;
+  }
+  ChgUnitVecAtDeg (Deg0, &Ux0, &Uy0);
+  ChgUnitVecAtDeg (Deg1, &Ux1, &Uy1);
+
+  for (Y = Y0; Y <= Y1; Y++) {
+    INT64  Dy = (INT64)Y * 256LL + 128LL - (INT64)Cy * 256LL;
+    for (X = X0; X <= X1; X++) {
+      INT64  Dx = (INT64)X * 256LL + 128LL - (INT64)Cx * 256LL;
+      INT64  R2 = Dx * Dx + Dy * Dy;
+      INT32  Cross0;
+      INT32  Cross1;
+      INT32  D;
+      UINT32 Cov;
+      UINT32 T256;
+      UINT32 Bell;
+
+      if ((R2 > (INT64)Rmax * Rmax) || (R2 < (INT64)Rmin * Rmin)) {
+        continue;
+      }
+      Cross0 = (INT32)(((INT64)Ux0 * Dy - (INT64)Uy0 * Dx) >> 16);
+      Cross1 = (INT32)((Dx * Uy1 - Dy * Ux1) >> 16);
+      if ((Cross0 < 0) || (Cross1 < 0)) {
+        continue;
+      }
+      D = ChgSqrtQ8 (R2) - Rq;
+      D = (D < 0) ? -D : D;
+      D -= Ht;
+      Cov = ChgEdgeCov (D);
+      if (Cov == 0U) {
+        continue;
+      }
+      /* Single global bell across the whole gloss arc: t = Cross0/(Cross0+Cross1) */
+      T256 = (UINT32)((Cross0 * 256) / (Cross0 + Cross1 + 1));
+      if (T256 > 256U) {
+        T256 = 256U;
+      }
+      Bell = (4U * T256 * (256U - T256)) / 256U;
+      Cov = (Cov * Bell) / 256U;
+      if (Cov > 0U) {
+        BlendPixel (S, X, Y, Rgb, Cov);
+      }
+    }
+  }
+}
+
+/* ---- Linux SDF font (tb_font_sdf.h) in fixed-point Q16 ---- */
+STATIC
+CONST struct tb_font_glyph *
+ChgFindGlyph (
+  IN CHAR8  Ch
+  )
+{
+  INT32  Idx;
+
+  for (Idx = 0; Idx < TB_FONT_NGLYPH; Idx++) {
+    if (tb_font_glyphs[Idx].ch == Ch) {
+      return &tb_font_glyphs[Idx];
+    }
+  }
+  return NULL;
+}
+
+STATIC
+INT32
+ChgGlyphCov (
+  IN CONST struct tb_font_glyph  *G,
+  IN INT32                       Uq16,
+  IN INT32                       Vq16
+  )
+{
+  INT32              X = Uq16 * G->w - 32768;
+  INT32              Y = Vq16 * G->h - 32768;
+  INT32              X0 = X >> 16;
+  INT32              Y0 = Y >> 16;
+  INT32              Fx = X & 0xFFFF;
+  INT32              Fy = Y & 0xFFFF;
+  CONST UINT8       *Row = tb_font_atlas + G->off;
+  INT32              S00, S10, S01, S11, S;
+
+  if (X0 < 0) X0 = 0;
+  if (Y0 < 0) Y0 = 0;
+  if (X0 >= G->w - 1) X0 = G->w - 2;
+  if (Y0 >= G->h - 1) Y0 = G->h - 2;
+  S00 = Row[(UINTN)Y0 * G->w + X0];
+  S10 = Row[(UINTN)Y0 * G->w + X0 + 1];
+  S01 = Row[(UINTN)(Y0 + 1) * G->w + X0];
+  S11 = Row[(UINTN)(Y0 + 1) * G->w + X0 + 1];
+  S = (INT32)((((INT64)(S00 * (65536 - Fx) + S10 * Fx) * (65536 - Fy)) +
+               ((INT64)(S01 * (65536 - Fx) + S11 * Fx) * Fy)) >> 16);
+  /* Return signed distance in Q16 source pixels: (S-128*65536)/127*spread*65536 */
+  return (INT32)(((INT64)(S - 128 * 65536) * TB_FONT_SPREAD) / 127);
+}
+
+STATIC
+VOID
+ChgAaText (
+  IN CONST TB710FU_UI_SURFACE  *S,
+  IN CONST CHAR8               *Text,
+  IN INT32                     CenterX,
+  IN INT32                     InkTop,
+  IN INT32                     DigitH,
+  IN UINT32                    Rgb
+  )
+{
+  INT32  ScaleQ16 = (DigitH << 16) / TB_FONT_REF_H;
+  INT32  AnchorQ16 = (InkTop << 16) - TB_FONT_REF_TOP * ScaleQ16;
+  INT32  TotalQ16 = 0;
+  INT32  CursorQ16;
+  CONST CHAR8  *P;
+
+  for (P = Text; *P != '\0'; P++) {
+    CONST struct tb_font_glyph  *G = ChgFindGlyph (*P);
+
+    if (G != NULL) {
+      TotalQ16 += G->adv * ScaleQ16;
+    }
+  }
+  CursorQ16 = (CenterX << 16) - TotalQ16 / 2;
+
+  for (P = Text; *P != '\0'; P++) {
+    CONST struct tb_font_glyph  *G = ChgFindGlyph (*P);
+    INT32  Oxq16, Oyq16, Wq16, Hq16;
+    INT32  Xa, Xb, Ya, Yb;
+    INT32  Py;
+
+    if (G == NULL) {
+      continue;
+    }
+    Oxq16 = CursorQ16 + G->ox * ScaleQ16;
+    Oyq16 = AnchorQ16 + G->oy * ScaleQ16;
+    Wq16  = G->w * ScaleQ16;
+    Hq16  = G->h * ScaleQ16;
+    Xa = (Oxq16 + 65535) / 65536;
+    Xb = (Oxq16 + Wq16) / 65536 + 1;
+    Ya = (Oyq16 + 65535) / 65536;
+    Yb = (Oyq16 + Hq16) / 65536 + 1;
+
+    for (Py = Ya; Py < Yb; Py++) {
+      INT32  Vq16 = (INT32)((((INT64)Py * 65536LL + 32768LL - Oyq16) * 65536LL) / Hq16);
+      INT32  Px;
+      if ((Vq16 < 0) || (Vq16 > 65536)) {
+        continue;
+      }
+      for (Px = Xa; Px < Xb; Px++) {
+        INT32  Uq16 = (INT32)((((INT64)Px * 65536LL + 32768LL - Oxq16) * 65536LL) / Wq16);
+        INT32  Sd;
+        INT32  C;
+        if ((Uq16 < 0) || (Uq16 > 65536)) {
+          continue;
+        }
+        Sd = ChgGlyphCov (G, Uq16, Vq16);
+        C = (INT32)(((32768LL + ((INT64)Sd * ScaleQ16 >> 16)) * 204LL) >> 16);
+        if (C > 0) {
+          BlendPixel (S, Px, Py, Rgb, (UINT32)((C > 255) ? 255 : C));
+        }
+      }
+    }
+    CursorQ16 += G->adv * ScaleQ16;
+  }
+}
+
+STATIC
+INT32
+ChgProgressDeg1 (
+  IN UINT32  Percent
+  )
+{
+  return -90 + (INT32)(CHG_TAU_DEG * ((Percent > 100U) ? 100U : Percent) / 100U);
+}
+
+/* Static progress arc + bright tip cap (no track, no gloss) */
+STATIC
+VOID
+DrawProgressRing (
+  IN CONST TB710FU_UI_SURFACE  *S,
+  IN INT32                     Cx,
+  IN INT32                     Cy,
+  IN INT32                     R,
+  IN INT32                     Thick,
+  IN UINT32                    Percent,
+  IN UINT32                    MainColor,
+  IN UINT32                    HiColor
+  )
+{
+  INT32  Deg0 = -90;
+  INT32  Deg1 = ChgProgressDeg1 (Percent);
+
+  if (Deg1 > Deg0) {
+    INT32  Ux = 0;
+    INT32  Uy = -65536;
+    INT32  Steps = ((Deg1 + 90) * 100) / CHG_STEP_DEG;
+    INT32  K;
+
+    ChgAaArc (S, Cx, Cy, R, Thick, Deg0, Deg1, MainColor);
+    for (K = 0; K < Steps; K++) {
+      INT32  Nx = (INT32)(((INT64)Ux * CHG_STEP_COS - (INT64)Uy * CHG_STEP_SIN) >> 16);
+      INT32  Ny = (INT32)(((INT64)Ux * CHG_STEP_SIN + (INT64)Uy * CHG_STEP_COS) >> 16);
+      Ux = Nx;
+      Uy = Ny;
+    }
+    ChgAaDisc (S, Cx + (INT32)(((INT64)Ux * R) >> 16),
+               Cy + (INT32)(((INT64)Uy * R) >> 16), (Thick * 72) / 100, HiColor);
+  }
+}
+
+/* Static-layer cache for the charger ring box: mirrors Linux tb-charger-ui
+ * fb.back/fb.cov so animation frames only restore the static layer and blend
+ * the gloss arc, leaving digits and power completely stable (no flicker). */
+STATIC UINT32  *mChargerStatic = NULL;
+STATIC INT32    mChargerStaticX0 = 0;
+STATIC INT32    mChargerStaticY0 = 0;
+STATIC INT32    mChargerStaticBW = 0;
+STATIC INT32    mChargerStaticBH = 0;
+
+VOID
+UiRenderCharger (
+  IN CONST TB710FU_UI_SURFACE  *Surface,
+  IN UINT32                    Percent,
+  IN BOOLEAN                   Charging,
+  IN BOOLEAN                   ScreenOn,
+  IN UINT32                    PowerMw,
+  IN BOOLEAN                   AnimateOnly,
+  IN UINT32                    PhaseMs
+  )
+{
+  INT32   W = (INT32)Surface->Width;
+  INT32   H = (INT32)Surface->Height;
+  INT32   ScaleS = ((W < H) ? W : H) * 35 / 100;   /* UI_SCALE = 0.35 */
+  INT32   Cx = W / 2;
+  INT32   Cy = H / 2 - H * 35 / 1000;              /* -0.035*0.35*H */
+  INT32   RingR = ScaleS * 335 / 1000;
+  INT32   RingT = ScaleS * 30 / 1000;
+  INT32   DigitH = ScaleS * 133 / 1000;
+  INT32   WattH = ScaleS * 62 / 1000;
+  INT32   RowY = Cy + DigitH * 62 / 100;
+  INT32   Bound = RingR + RingT + 4;
+  INT32   X0, Y0, BW, BH;
+  CHAR8   Buf[32];
+  UINT32  MainColor = CHG_COL_GREEN;
+  UINT32  HiColor = CHG_COL_GREEN_HI;
+  UINT32  Pct = (Percent > 100U) ? 100U : Percent;
+
+  X0 = Cx - Bound;
+  Y0 = Cy - Bound;
+  BW = Bound * 2;
+  BH = Bound * 2;
+
+  if (!ScreenOn) {
+    FillRectSolid (Surface, 0, 0, W, H, 0x00000000U);
+    BlitRect (Surface, 0, 0, W, H);
+    return;
+  }
+  if (Pct < 10U) {
+    MainColor = CHG_COL_RED;
+    HiColor   = CHG_COL_RED_HI;
+  } else if (Pct < 20U) {
+    MainColor = CHG_COL_AMBER;
+    HiColor   = CHG_COL_AMBER_HI;
+  }
+
+  if (AnimateOnly) {
+    INT32  Row;
+    INT32  Deg0 = -90;
+    INT32  Deg1 = ChgProgressDeg1 (Pct);
+
+    if ((mChargerStatic == NULL) ||
+        (mChargerStaticX0 != X0) || (mChargerStaticY0 != Y0) ||
+        (mChargerStaticBW != BW) || (mChargerStaticBH != BH))
+    {
+      return;
+    }
+    /* Restore the clean static layer (digits/power never redrawn per frame) */
+    for (Row = 0; Row < BH; Row++) {
+      CopyMem (Surface->ShadowFb + (UINTN)(Y0 + Row) * Surface->Width + (UINTN)X0,
+               mChargerStatic + (UINTN)Row * BW,
+               (UINTN)BW * sizeof (UINT32));
+    }
+    if (Charging && (Pct > 3U) && (Pct < 100U)) {
+      INT32  Sweep = Deg1 - Deg0;
+      INT32  H1 = Deg0 + (INT32)(((PhaseMs % 2200U) * (UINT32)Sweep) / 2200U) + Sweep / 50;
+      INT32  H0 = H1 - (Sweep * 20) / 100;
+
+      if (H1 > Deg1) H1 = Deg1;
+      if (H0 < Deg0) H0 = Deg0;
+      if (H1 - H0 > 2) {
+        ChgAaArcGlow (Surface, Cx, Cy, RingR, (RingT * 130) / 100, H0, H1, CHG_COL_GLOW);
+      }
+    }
+    BlitRect (Surface, X0, Y0, BW, BH);
+    return;
+  }
+
+  /* Static layer: no grey track, only the filled progress arc + tip.
+   * First frame paints the whole screen; subsequent refreshes touch only the
+   * 520x520 ring box to avoid full-frame blit tearing on the digits. */
+  {
+    BOOLEAN  First = (mChargerStatic == NULL);
+    INT32    Rx = First ? 0 : X0;
+    INT32    Ry = First ? 0 : Y0;
+    INT32    Rw = First ? W : BW;
+    INT32    Rh = First ? H : BH;
+
+    FillRectSolid (Surface, Rx, Ry, Rw, Rh, CHG_COL_BG);
+    DrawProgressRing (Surface, Cx, Cy, RingR, RingT, Pct, MainColor, HiColor);
+
+    AsciiSPrint (Buf, sizeof (Buf), "%d", (INT32)Pct);
+    ChgAaText (Surface, Buf, Cx, Cy - DigitH / 2, DigitH, CHG_COL_WHITE);
+
+    if (Charging) {
+      /* Bolt: +50% size, shifted 1.5 SDF chars further left from the power text */
+      DrawBoltAA (Surface, Cx - 23 * WattH / 8, RowY - WattH / 4, WattH * 3 / 2, MainColor);
+    }
+    if (PowerMw >= 100U) {
+      UINT32  Tenths = (PowerMw + 50U) / 100U;
+      AsciiSPrint (Buf, sizeof (Buf), "%d.%dW", (INT32)(Tenths / 10U), (INT32)(Tenths % 10U));
+      ChgAaText (Surface, Buf, Cx + WattH / 4, RowY, WattH, CHG_COL_SUBTEXT);
+    } else {
+      ChgAaText (Surface, "--W", Cx + WattH / 4, RowY, WattH, CHG_COL_SUBTEXT);
+    }
+    BlitRect (Surface, Rx, Ry, Rw, Rh);
+  }
+
+  /* Snapshot the ring box as the static cache before blending gloss */
+  if ((mChargerStatic == NULL) ||
+      (mChargerStaticX0 != X0) || (mChargerStaticY0 != Y0) ||
+      (mChargerStaticBW != BW) || (mChargerStaticBH != BH))
+  {
+    if (mChargerStatic != NULL) {
+      FreePool (mChargerStatic);
+    }
+    mChargerStatic = AllocatePool ((UINTN)BW * (UINTN)BH * sizeof (UINT32));
+    mChargerStaticX0 = X0;
+    mChargerStaticY0 = Y0;
+    mChargerStaticBW = BW;
+    mChargerStaticBH = BH;
+  }
+  if (mChargerStatic != NULL) {
+    INT32  Row;
+    for (Row = 0; Row < BH; Row++) {
+      CopyMem (mChargerStatic + (UINTN)Row * BW,
+               Surface->ShadowFb + (UINTN)(Y0 + Row) * Surface->Width + (UINTN)X0,
+               (UINTN)BW * sizeof (UINT32));
+    }
+  }
 }
 
 VOID
